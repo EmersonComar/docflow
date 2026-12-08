@@ -17,12 +17,16 @@ concurrency:
   group: snap-security-rebuild
   cancel-in-progress: false
 
+env:
+  DEFAULT_FLUTTER_VERSION: "3.47.7"
+
 jobs:
   resolve:
     name: Resolve latest release tag
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      flutter: ${{ steps.flutter.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,6 +42,15 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Recompilando $TAG"
 
+      - id: flutter
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          VERSION=$(git show "$TAG:.flutter-version" 2>/dev/null | tr -d '[:space:]' || true)
+          VERSION=${VERSION:-$DEFAULT_FLUTTER_VERSION}
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Flutter $VERSION"
+
   test:
     name: Analyze & test (${{ needs.resolve.outputs.tag }})
     needs: resolve
@@ -50,6 +63,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ needs.resolve.outputs.flutter }}
           cache: true
 
       - run: flutter pub get
