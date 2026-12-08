@@ -1,0 +1,148 @@
+name: Snap Security Rebuild
+
+on:
+  schedule:
+    - cron: "0 9 * * 2" 
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publicar mesmo sem mudança nas libs"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snap-security-rebuild
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve latest release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: tag
+        run: |
+          TAG=$(git tag --list 'v*.*.*' --sort=-v:refname | head -1)
+          if [ -z "$TAG" ]; then
+            echo "::error::Nenhuma tag v*.*.* encontrada"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Recompilando $TAG"
+
+  test:
+    name: Analyze & test (${{ needs.resolve.outputs.tag }})
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+      - run: flutter analyze --fatal-infos
+      - run: flutter test
+
+  rebuild:
+    name: Rebuild snap (${{ matrix.arch }})
+    needs: [resolve, test]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+
+      - uses: snapcore/action-build@v1
+        id: build
+        with:
+          build-info: true 
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq squashfs-tools xvfb xauth
+          sudo snap install yq
+
+      - name: Smoke test
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
+        run: |
+          sudo snap install --dangerous "$SNAP_FILE"
+          set +e
+          timeout 20 xvfb-run -a snap run docflow
+          status=$?
+          set -e
+          if [ "$status" -ne 124 ]; then
+            echo "::error::docflow encerrou durante a inicialização (exit $status)"
+            exit 1
+          fi
+
+      - name: Compare with published candidate
+        id: diff
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          packages() { unsquashfs -cat "$1" snap/manifest.yaml 2>/dev/null \
+            | yq '.primed-stage-packages[]' | sort || true; }
+          version() { unsquashfs -cat "$1" meta/snap.yaml | yq '.version'; }
+
+          NEW_VERSION=$(version "$SNAP_FILE")
+
+          if ! snap download docflow --channel=candidate --basename=published >/dev/null; then
+            echo "Nada publicado em candidate para ${{ matrix.arch }}; publicando."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PUB_VERSION=$(version published.snap)
+          if [ "$PUB_VERSION" != "$NEW_VERSION" ]; then
+            # Evita sobrescrever em candidate uma versão diferente da última tag
+            # (ex.: upload manual de algo mais novo, ou tag ainda não lançada).
+            echo "::warning::candidate tem $PUB_VERSION e a última tag é $NEW_VERSION; não publicando."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$FORCE" = "true" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if diff -u <(packages published.snap) <(packages "$SNAP_FILE"); then
+            echo "Nenhuma lib mudou; nada a publicar."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to candidate
+        if: steps.diff.outputs.publish == 'true'
+        uses: snapcore/action-publish@v1
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        with:
+          snap: ${{ steps.build.outputs.snap }}
+          release: candidate
